@@ -59,9 +59,21 @@ def draft_node(state: AgentState):
     
     strict_clause = "\nIf the answer is not in the context, say 'I cannot find the answer in the provided documents.'" if state["settings"] and state["settings"].strict_grounding else ""
     
-    formatting_clause = "\n\nCRITICAL FORMATTING RULES:\n1. Structure your answer beautifully using Markdown.\n2. Use clear headers (##, ###) to separate logical sections.\n3. Use bullet points and bold text for readability.\n4. Do not return a giant wall of text.\n5. Include citations like [Source: filename] at the end of relevant points."
+    formatting_clause = """
+
+CRITICAL OUTPUT FORMATTING INSTRUCTIONS (YOU MUST FOLLOW THESE EXACTLY):
+1. ALWAYS structure your response using clean Markdown formatting.
+2. Start with a brief 1-2 sentence summary paragraph.
+3. Use ## and ### headers to organize information into logical sections.
+4. Use bullet points (- ) for lists of items, features, or details.
+5. Use **bold text** to highlight key terms, names, and important values.
+6. Keep paragraphs short (2-3 sentences maximum).
+7. Add a --- horizontal rule between major sections.
+8. Place citations [Source: filename] inline next to the relevant information.
+9. NEVER return a wall of unformatted text. ALWAYS use headers and bullet points.
+10. If describing a person, organize by: Overview, Education, Experience, Skills, Achievements."""
     
-    system_prompt = f"{base_prompt}{strict_clause}{formatting_clause}\n\nContext: {context_str}"
+    system_prompt = f"{base_prompt}{strict_clause}{formatting_clause}\n\nContext:\n{context_str}"
     
     if feedback:
         system_prompt += f"\n\nReviewer Feedback to incorporate: {feedback}"

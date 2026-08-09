@@ -7,7 +7,7 @@ from fastapi.middleware.cors import CORSMiddleware
 import jwt
 from pydantic import BaseModel
 
-from rag import process_and_ingest_pdf, get_user_documents_and_stats
+from rag import process_and_ingest_document, get_user_documents_and_stats
 from agents import process_question
 from database import engine, get_db, Base
 from models import UserSettings, QueryLog, AgentStat

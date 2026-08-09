@@ -183,6 +183,16 @@ def retrieve_context(query: str, user_id: str, settings: UserSettings = None, to
         query_embeddings=[query_embedding],
         n_results=k,
         where={"user_id": user_id}
+    )
+    
+    context = []
+    if results['documents'] and len(results['documents'][0]) > 0:
+        for i, doc in enumerate(results['documents'][0]):
+            meta = results['metadatas'][0][i]
+            context.append(f"[Source: {meta.get('source', 'unknown')}] {doc}")
+            
+    return context
+
 def delete_document(filename: str, user_id: str):
     collection = get_collection()
     collection.delete(where={"$and": [{"user_id": user_id}, {"source": filename}]})

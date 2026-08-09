@@ -1,5 +1,43 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useMemo } from "react";
 import { useAuth, SignedIn, SignedOut, SignIn, UserButton } from "@clerk/clerk-react";
+
+// ─── Lightweight Markdown Renderer ─────────────────────────────────────────────
+function renderMarkdown(md: string): string {
+  let html = md
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    // Code blocks
+    .replace(/```([\s\S]*?)```/g, '<pre style="background:#1a1a1a;color:#e0e0e0;padding:14px 18px;border-radius:10px;overflow-x:auto;font-size:13px;line-height:1.5;margin:10px 0"><code>$1</code></pre>')
+    // Inline code
+    .replace(/`([^`]+)`/g, '<code style="background:#F0F0EE;padding:2px 6px;border-radius:4px;font-size:12px;color:#E8602C">$1</code>')
+    // Headers
+    .replace(/^### (.+)$/gm, '<h3 style="margin:16px 0 8px;font-size:15px;font-weight:700;color:#111">$1</h3>')
+    .replace(/^## (.+)$/gm, '<h2 style="margin:18px 0 10px;font-size:17px;font-weight:700;color:#111">$1</h2>')
+    .replace(/^# (.+)$/gm, '<h1 style="margin:20px 0 12px;font-size:20px;font-weight:800;color:#111">$1</h1>')
+    // Bold + Italic
+    .replace(/\*\*\*(.+?)\*\*\*/g, '<strong><em>$1</em></strong>')
+    .replace(/\*\*(.+?)\*\*/g, '<strong style="font-weight:700;color:#111">$1</strong>')
+    .replace(/\*(.+?)\*/g, '<em>$1</em>')
+    // Horizontal rule
+    .replace(/^---$/gm, '<hr style="border:none;border-top:1px solid #E8E8E8;margin:16px 0"/>')
+    // Bullet points
+    .replace(/^[\-\*] (.+)$/gm, '<li style="margin:4px 0;line-height:1.6">$1</li>')
+    // Numbered list
+    .replace(/^\d+\. (.+)$/gm, '<li style="margin:4px 0;line-height:1.6">$1</li>')
+    // Line breaks
+    .replace(/\n\n/g, '<br/><br/>')
+    .replace(/\n/g, '<br/>');
+  // Wrap consecutive <li> tags in <ul>
+  html = html.replace(/((?:<li[^>]*>.*?<\/li>(?:<br\/>)?)+)/g, '<ul style="margin:8px 0 8px 20px;padding:0;list-style-type:disc">$1</ul>');
+  html = html.replace(/<ul([^>]*)>(.*?)<\/ul>/gs, (match, attrs, inner) => {
+    return '<ul' + attrs + '>' + inner.replace(/<br\/>/g, '') + '</ul>';
+  });
+  return html;
+}
+
+function MarkdownContent({ text }: { text: string }) {
+  const html = useMemo(() => renderMarkdown(text), [text]);
+  return <div className="md-content" dangerouslySetInnerHTML={{ __html: html }} />;
+}
 
 // ─── Icons ────────────────────────────────────────────────────────────────────
 const Icon = ({ d, size = 18, stroke = 1.5 }: { d: string; size?: number; stroke?: number }) => (
@@ -572,7 +610,7 @@ function AskSaarthi() {
                     lineHeight: 1.65,
                     color: "#222",
                   }}>
-                    {msg.text}
+                    <MarkdownContent text={msg.text} />
                   </div>
 
                   {/* Sources */}
