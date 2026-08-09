@@ -1,0 +1,10 @@
+{
+  "description": "Create visually accurate web designs by referencing provided templates, streamlining the design process for developers and designers.",
+  "robots": {
+    "index": false
+  },
+  "accessibility": {
+    "addBypassLinks": false,
+    "ignoreReducedMotion": false
+  }
+}
