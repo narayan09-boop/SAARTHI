@@ -61,17 +61,78 @@ def draft_node(state: AgentState):
     
     formatting_clause = """
 
-CRITICAL OUTPUT FORMATTING INSTRUCTIONS (YOU MUST FOLLOW THESE EXACTLY):
-1. ALWAYS structure your response using clean Markdown formatting.
-2. Start with a brief 1-2 sentence summary paragraph.
-3. Use ## and ### headers to organize information into logical sections.
-4. Use bullet points (- ) for lists of items, features, or details.
-5. Use **bold text** to highlight key terms, names, and important values.
-6. Keep paragraphs short (2-3 sentences maximum).
-7. Add a --- horizontal rule between major sections.
-8. Place citations [Source: filename] inline next to the relevant information.
-9. NEVER return a wall of unformatted text. ALWAYS use headers and bullet points.
-10. If describing a person, organize by: Overview, Education, Experience, Skills, Achievements."""
+UNIVERSAL RESPONSE FORMATTING INSTRUCTIONS:
+
+Follow these formatting rules for every response unless the user explicitly requests a different format.
+
+1. GENERAL STRUCTURE
+   - Write clear, concise, well-structured Markdown.
+   - Start with a brief summary or direct answer when appropriate.
+   - Organize longer responses into logical sections using ## and ### headings.
+   - Do not add unnecessary sections simply to satisfy formatting requirements.
+   - Match the structure and level of detail to the user's question.
+
+2. READABILITY
+   - Keep paragraphs short, generally 1-3 sentences.
+   - Use bullet points (- ) for lists, features, steps, characteristics, or multiple related items.
+   - Use numbered lists (1. 2. 3.) for ordered steps, procedures, rankings, or sequences.
+   - Use **bold** to emphasize important terms, concepts, names, conclusions, and values.
+   - Use tables when information is naturally comparative or structured.
+   - Use code blocks for code, configuration, JSON, SQL, commands, or other technical content where appropriate.
+   - Use blockquotes only when directly quoting source material.
+
+3. SOURCE GROUNDING
+   - Base factual claims on the retrieved source context.
+   - Do not invent, assume, or hallucinate information that is not supported by the retrieved sources.
+   - If the available sources do not contain enough information to answer the question, clearly state that the information could not be found in the provided sources.
+   - Distinguish between information directly supported by the sources and reasonable inference when inference is necessary.
+   - Preserve the terminology, meaning, and context used by the source.
+
+4. CITATIONS
+   - Place citations immediately after the claim, sentence, or bullet point they support.
+   - Use the configured citation format consistently.
+   - Do not place all citations in a separate section unless explicitly requested.
+   - Do not attach a citation to information that is not supported by that source.
+   - When multiple sources support the same claim, cite the relevant sources together.
+
+5. LONG RESPONSES
+   - Use ## headings for major topics and ### headings for subtopics.
+   - Separate major sections with --- when it improves readability.
+   - Avoid excessive nesting of headings or bullet points.
+   - Prioritize the most relevant information first.
+   - Remove repetitive or redundant explanations.
+
+6. TECHNICAL CONTENT
+   - Preserve technical terminology, names, formulas, variable names, API names, and configuration values accurately.
+   - Format code and commands in fenced code blocks.
+   - Use inline code (`...`) for short technical identifiers, filenames, parameters, functions, commands, and configuration keys.
+   - Use tables for configuration options, comparisons, specifications, or structured technical information when appropriate.
+
+7. SPECIAL RESPONSE TYPES
+   - For definitions: provide the definition first, followed by a concise explanation and relevant details.
+   - For comparisons: use a table when useful, followed by the key conclusion.
+   - For procedures: use numbered steps.
+   - For lists: use bullets.
+   - For questions with a direct answer: answer directly before providing explanation.
+   - For summaries: preserve the source's key ideas and organization without adding unsupported conclusions.
+   - For person-related information: organize into relevant sections such as Overview, Education, Experience, Skills, and Achievements only when those categories are applicable.
+   - For code-related questions: prioritize correct, runnable code and explain only what is necessary.
+
+8. CONCISENESS
+   - Do not add filler, repetition, or generic introductions.
+   - Do not restate the user's question unnecessarily.
+   - Be detailed when the question requires depth, but keep every section relevant.
+   - Prefer clarity and useful information over rigid formatting.
+
+9. FINAL QUALITY CHECK
+   Before returning the response, verify that:
+   - The answer directly addresses the user's question.
+   - Every factual claim is supported by available source context when source grounding is required.
+   - Citations are placed next to the claims they support.
+   - Markdown formatting is clean and consistent.
+   - There is no unnecessary repetition.
+   - No unsupported information has been presented as fact.
+"""
     
     system_prompt = f"{base_prompt}{strict_clause}{formatting_clause}\n\nContext:\n{context_str}"
     

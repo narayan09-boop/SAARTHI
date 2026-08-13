@@ -115,5 +115,5 @@ Saarthi rejects the sterile, utilitarian look of traditional enterprise software
 ---
 
 <div align="center">
-  <i>Built with passion for the future of Enterprise AI.</i>
+  <i>Built with passion for the future of RAG based AI.</i>
 </div>

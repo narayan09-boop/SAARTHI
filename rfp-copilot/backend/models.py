@@ -65,3 +65,19 @@ class AgentStat(Base):
     calls = Column(Integer, default=0)
     total_latency = Column(Float, default=0.0)
     successes = Column(Integer, default=0)
+
+class Conversation(Base):
+    __tablename__ = "conversations"
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    user_id = Column(String, index=True)
+    title = Column(String, default="New Conversation")
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)
+    updated_at = Column(DateTime, default=datetime.datetime.utcnow, onupdate=datetime.datetime.utcnow)
+
+class ChatMessage(Base):
+    __tablename__ = "chat_messages"
+    id = Column(Integer, primary_key=True, index=True, autoincrement=True)
+    conversation_id = Column(Integer, index=True)
+    role = Column(String)  # "user" or "ai"
+    text = Column(String)
+    created_at = Column(DateTime, default=datetime.datetime.utcnow)

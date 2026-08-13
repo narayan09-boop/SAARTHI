@@ -1,5 +1,5 @@
 import { useState, useEffect, useRef, useMemo } from "react";
-import { useAuth, SignedIn, SignedOut, SignIn, UserButton } from "@clerk/clerk-react";
+import { useAuth, useUser, SignedIn, SignedOut, SignIn, UserButton } from "@clerk/clerk-react";
 
 // ─── Lightweight Markdown Renderer ─────────────────────────────────────────────
 function renderMarkdown(md: string): string {
@@ -73,20 +73,21 @@ const icons = {
 };
 
 // ─── Types ────────────────────────────────────────────────────────────────────
-type Page = "dashboard" | "knowledge" | "ask" | "agents" | "documents" | "analytics" | "settings";
+type Page = "dashboard" | "knowledge" | "ask" | "agents" | "documents" | "analytics" | "settings" | "admin";
 
 // ─── Sidebar ──────────────────────────────────────────────────────────────────
-const navItems: { id: Page; label: string; icon: string }[] = [
+const navItems: { id: Page; label: string; icon: string; adminOnly?: boolean }[] = [
   { id: "dashboard", label: "Dashboard", icon: icons.dashboard },
   { id: "knowledge", label: "Knowledge Base", icon: icons.knowledge },
   { id: "ask", label: "Ask Saarthi", icon: icons.ask },
   { id: "agents", label: "Agents", icon: icons.agents },
   { id: "documents", label: "Documents", icon: icons.documents },
   { id: "analytics", label: "Analytics", icon: icons.analytics },
+  { id: "admin", label: "Admin Panel", icon: icons.shield, adminOnly: true },
   { id: "settings", label: "Settings", icon: icons.settings },
 ];
 
-function Sidebar({ active, onNav }: { active: Page; onNav: (p: Page) => void }) {
+function Sidebar({ active, onNav, isAdmin }: { active: Page; onNav: (p: Page) => void; isAdmin: boolean }) {
   return (
     <aside
       style={{
@@ -125,7 +126,7 @@ function Sidebar({ active, onNav }: { active: Page; onNav: (p: Page) => void }) 
 
       {/* Nav Items */}
       <nav style={{ display: "flex", flexDirection: "column", gap: 4, width: "100%", padding: "0 10px", flex: 1 }}>
-        {navItems.map((item) => {
+        {navItems.filter(item => !item.adminOnly || isAdmin).map((item) => {
           const isActive = active === item.id;
           return (
             <button
@@ -516,15 +517,89 @@ function AskSaarthi() {
   const [messages, setMessages] = useState<Message[]>([
     {
       role: "ai",
-      text: "Hi Narayan! I am your AI Saarthi. How can I help you navigate your enterprise knowledge today?",
+      text: "Hi! I am your AI Saarthi. How can I help you navigate your enterprise knowledge today?",
     }
   ]);
   const [input, setInput] = useState("");
   const [expandedSources, setExpandedSources] = useState<number[]>([1]);
   const [typing, setTyping] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
+  const [conversationId, setConversationId] = useState<number | null>(() => {
+    const saved = localStorage.getItem("currentConversationId");
+    return saved ? parseInt(saved, 10) : null;
+  });
+
+  useEffect(() => {
+    if (conversationId) {
+      localStorage.setItem("currentConversationId", conversationId.toString());
+    } else {
+      localStorage.removeItem("currentConversationId");
+    }
+  }, [conversationId]);
+  const [conversations, setConversations] = useState<any[]>([]);
+  const [sidebarOpen, setSidebarOpen] = useState(true);
 
   const { getToken } = useAuth();
+
+  // Fetch past conversations
+  const fetchConversations = async () => {
+    try {
+      const token = await getToken();
+      const res = await fetch("http://localhost:8080/api/conversations", {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setConversations(data);
+      }
+    } catch (e) { console.error(e); }
+  };
+
+  useEffect(() => { 
+    fetchConversations(); 
+    const saved = localStorage.getItem("currentConversationId");
+    if (saved) {
+      loadConversation(parseInt(saved, 10));
+    }
+  }, []);
+
+  // Load a past conversation
+  const loadConversation = async (convId: number) => {
+    try {
+      const token = await getToken();
+      const res = await fetch(`http://localhost:8080/api/conversations/${convId}`, {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setConversationId(convId);
+        setMessages(data.messages.map((m: any) => ({ role: m.role, text: m.text })));
+      }
+    } catch (e) { console.error(e); }
+  };
+
+  // Start new conversation
+  const newConversation = () => {
+    setConversationId(null);
+    setMessages([{
+      role: "ai",
+      text: "Hi! I am your AI Saarthi. How can I help you navigate your enterprise knowledge today?",
+    }]);
+  };
+
+  // Delete a conversation
+  const deleteConv = async (convId: number, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      const token = await getToken();
+      await fetch(`http://localhost:8080/api/conversations/${convId}`, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (conversationId === convId) newConversation();
+      fetchConversations();
+    } catch (e) { console.error(e); }
+  };
 
   const send = async () => {
     if (!input.trim()) return;
@@ -538,20 +613,24 @@ function AskSaarthi() {
       const res = await fetch("http://localhost:8080/api/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
-        body: JSON.stringify({ question: q }),
+        body: JSON.stringify({ question: q, conversation_id: conversationId }),
       });
       if (res.ok) {
         const data = await res.json();
+        if (!conversationId && data.conversation_id) {
+          setConversationId(data.conversation_id);
+        }
         setMessages((prev) => [
           ...prev,
           {
             role: "ai",
             text: data.answer,
-            sources: [], // dynamic sources not implemented in backend yet
+            sources: [],
             trace: ["Router Agent", "Retrieval Agent", "Verification Agent"],
           },
         ]);
         setExpandedSources((prev) => [...prev, messages.length + 1]);
+        fetchConversations();
       }
     } catch (e) {
       console.error(e);
@@ -564,20 +643,108 @@ function AskSaarthi() {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
   }, [messages, typing]);
 
-  return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100%", gap: 0 }}>
-      {/* Header */}
-      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 24 }}>
-        <div>
-          <h1 style={{ margin: 0, fontSize: 38, fontWeight: 800, color: "#111", letterSpacing: "-0.04em" }}>Ask Saarthi</h1>
-          <p style={{ margin: "6px 0 0", fontSize: 15, color: "#8A8A8A" }}>Search your organization's knowledge with grounded AI.</p>
-        </div>
-        <Badge orange><StatusDot pulse /> 3 agents online</Badge>
-      </div>
+  // Time ago helper for conversations
+  const convTimeAgo = (iso: string) => {
+    if (!iso) return "";
+    const diff = (Date.now() - new Date(iso).getTime()) / 1000;
+    if (diff < 60) return "Just now";
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    return `${Math.floor(diff / 86400)}d ago`;
+  };
 
-      {/* Chat area */}
-      <Card style={{ flex: 1, overflow: "hidden", display: "flex", flexDirection: "column", marginBottom: 16 }}>
-        <div style={{ flex: 1, overflowY: "auto", padding: "24px 28px", display: "flex", flexDirection: "column", gap: 20 }}>
+  return (
+    <div style={{ display: "flex", height: "100%", gap: 16 }}>
+      {/* Conversation Sidebar */}
+      {sidebarOpen && (
+        <div style={{ width: 280, flexShrink: 0, display: "flex", flexDirection: "column", gap: 0 }}>
+          <Card style={{ flex: 1, overflow: "hidden", display: "flex", flexDirection: "column" }}>
+            <div style={{ padding: "16px 18px", borderBottom: "1px solid #F0F0EE", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+              <span style={{ fontSize: 13, fontWeight: 700, color: "#111", textTransform: "uppercase", letterSpacing: "0.04em" }}>Conversations</span>
+              <button
+                onClick={newConversation}
+                style={{ display: "flex", alignItems: "center", gap: 4, background: "#111", color: "white", border: "none", borderRadius: 8, padding: "6px 12px", fontSize: 11, fontWeight: 600, cursor: "pointer", fontFamily: "Inter" }}
+              >
+                <Icon d={icons.plus} size={12} stroke={2.5} /> New
+              </button>
+            </div>
+            <div style={{ flex: 1, overflowY: "auto", padding: "8px" }}>
+              {conversations.length === 0 ? (
+                <div style={{ padding: "32px 16px", textAlign: "center" }}>
+                  <p style={{ margin: 0, fontSize: 13, color: "#BBBBBB" }}>No conversations yet</p>
+                  <p style={{ margin: "6px 0 0", fontSize: 12, color: "#D0D0D0" }}>Start asking questions!</p>
+                </div>
+              ) : (
+                conversations.map((conv: any) => (
+                  <div
+                    key={conv.id}
+                    onClick={() => loadConversation(conv.id)}
+                    style={{
+                      padding: "12px 14px",
+                      borderRadius: 10,
+                      cursor: "pointer",
+                      background: conversationId === conv.id ? "#FFF0EB" : "transparent",
+                      border: conversationId === conv.id ? "1px solid #F5C4B0" : "1px solid transparent",
+                      marginBottom: 4,
+                      transition: "all 0.15s",
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "flex-start",
+                      gap: 8,
+                    }}
+                    onMouseEnter={(e) => { if (conversationId !== conv.id) e.currentTarget.style.background = "#FAFAF8"; }}
+                    onMouseLeave={(e) => { if (conversationId !== conv.id) e.currentTarget.style.background = "transparent"; }}
+                  >
+                    <div style={{ flex: 1, minWidth: 0 }}>
+                      <p style={{
+                        margin: 0,
+                        fontSize: 13,
+                        fontWeight: 600,
+                        color: conversationId === conv.id ? "#E8602C" : "#333",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}>{conv.title}</p>
+                      <p style={{ margin: "4px 0 0", fontSize: 11, color: "#BBBBBB" }}>{convTimeAgo(conv.updated_at)}</p>
+                    </div>
+                    <button
+                      onClick={(e) => deleteConv(conv.id, e)}
+                      style={{ background: "none", border: "none", color: "#D0D0D0", cursor: "pointer", padding: 2, display: "flex", flexShrink: 0 }}
+                      title="Delete conversation"
+                    >
+                      <Icon d={icons.trash} size={13} />
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </Card>
+        </div>
+      )}
+
+      {/* Main Chat Area */}
+      <div style={{ display: "flex", flexDirection: "column", flex: 1, height: "100%", gap: 0 }}>
+        {/* Header */}
+        <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 24 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <button
+              onClick={() => setSidebarOpen(!sidebarOpen)}
+              style={{ background: "#F3F3F1", border: "1px solid #E8E8E8", borderRadius: 8, padding: 6, cursor: "pointer", display: "flex" }}
+              title={sidebarOpen ? "Hide sidebar" : "Show sidebar"}
+            >
+              <Icon d={icons.chevronRight} size={14} />
+            </button>
+            <div>
+              <h1 style={{ margin: 0, fontSize: 38, fontWeight: 800, color: "#111", letterSpacing: "-0.04em" }}>Ask Saarthi</h1>
+              <p style={{ margin: "6px 0 0", fontSize: 15, color: "#8A8A8A" }}>Search your organization's knowledge with grounded AI.</p>
+            </div>
+          </div>
+          <Badge orange><StatusDot pulse /> 3 agents online</Badge>
+        </div>
+
+        {/* Chat area */}
+        <Card style={{ flex: 1, overflow: "hidden", display: "flex", flexDirection: "column", marginBottom: 16 }}>
+          <div style={{ flex: 1, overflowY: "auto", padding: "24px 28px", display: "flex", flexDirection: "column", gap: 20 }}>
           {messages.map((msg, i) => (
             <div key={i} className="animate-slide-up" style={{ display: "flex", flexDirection: "column", gap: 10, alignItems: msg.role === "user" ? "flex-end" : "flex-start" }}>
               {msg.role === "user" ? (
@@ -677,9 +844,6 @@ function AskSaarthi() {
             padding: "12px 16px",
             border: "1px solid #E8E8E8",
           }}>
-            <button style={{ background: "none", border: "none", color: "#BBBBBB", cursor: "pointer", display: "flex" }}>
-              <Icon d={icons.attach} size={18} />
-            </button>
             <input
               value={input}
               onChange={(e) => setInput(e.target.value)}
@@ -695,15 +859,14 @@ function AskSaarthi() {
                 fontFamily: "Inter",
               }}
             />
-            <button style={{ background: "none", border: "none", color: "#BBBBBB", cursor: "pointer", display: "flex" }}>
-              <Icon d={icons.mic} size={18} />
-            </button>
+
             <button
               onClick={send}
               style={{
                 width: 34,
                 height: 34,
                 background: "#111",
+                color: "white",
                 borderRadius: 10,
                 border: "none",
                 display: "flex",
@@ -718,6 +881,7 @@ function AskSaarthi() {
           </div>
         </div>
       </Card>
+      </div>
     </div>
   );
 }
@@ -1837,9 +2001,449 @@ function Settings() {
   );
 }
 
+// ─── Custom Hook: User Role ───────────────────────────────────────────────────
+function useUserRole() {
+  const [role, setRole] = useState<"admin" | "user">("user");
+  const [email, setEmail] = useState("");
+  const { getToken } = useAuth();
+  const { user } = useUser();
+  useEffect(() => {
+    const fetchRole = async () => {
+      try {
+        const token = await getToken();
+        if (!token) return;
+        const userEmail = user?.primaryEmailAddress?.emailAddress || "";
+        const res = await fetch(`http://localhost:8080/api/me?email=${encodeURIComponent(userEmail)}`, {
+          headers: { Authorization: `Bearer ${token}` }
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setRole(data.role);
+          setEmail(data.email);
+        }
+      } catch (e) {
+        console.error("Failed to fetch user role", e);
+      }
+    };
+    fetchRole();
+  }, [getToken, user]);
+  return { role, email, isAdmin: role === "admin" };
+}
+
+// ─── PAGE: Admin Panel ────────────────────────────────────────────────────────
+function AdminPanel() {
+  const [analytics, setAnalytics] = useState<any>(null);
+  const [users, setUsers] = useState<any[]>([]);
+  const [system, setSystem] = useState<any>(null);
+  const [logs, setLogs] = useState<any[]>([]);
+  const [mounted, setMounted] = useState(false);
+  const [userSearch, setUserSearch] = useState("");
+  const { getToken } = useAuth();
+
+  useEffect(() => { const t = setTimeout(() => setMounted(true), 60); return () => clearTimeout(t); }, []);
+
+  useEffect(() => {
+    const fetchAdminData = async () => {
+      try {
+        let token: string | null = null;
+        try { token = await getToken(); } catch(e) {}
+        if (!token) token = localStorage.getItem("adminToken");
+        if (!token) return;
+        const headers = { Authorization: `Bearer ${token}` };
+
+        const [analyticsRes, usersRes, systemRes, logsRes] = await Promise.all([
+          fetch("http://localhost:8080/api/admin/analytics", { headers }),
+          fetch("http://localhost:8080/api/admin/users", { headers }),
+          fetch("http://localhost:8080/api/admin/system", { headers }),
+          fetch("http://localhost:8080/api/admin/logs", { headers }),
+        ]);
+
+        if (analyticsRes.ok) setAnalytics(await analyticsRes.json());
+        if (usersRes.ok) setUsers(await usersRes.json());
+        if (systemRes.ok) setSystem(await systemRes.json());
+        if (logsRes.ok) setLogs(await logsRes.json());
+      } catch (e) {
+        console.error("Admin data fetch error", e);
+      }
+    };
+    fetchAdminData();
+  }, [getToken]);
+
+  const kpiQ1 = useCountUp(analytics?.total_queries || 0, 1400, 100);
+  const kpiQ2 = useCountUp(analytics?.total_users || 0, 1400, 200);
+  const kpiQ3 = useCountUp(analytics?.total_documents || 0, 1400, 300);
+  const kpiQ4 = useCountUp(analytics?.total_conversations || 0, 1400, 400);
+
+  const filteredUsers = users.filter((u: any) =>
+    u.user_id.toLowerCase().includes(userSearch.toLowerCase())
+  );
+
+  const timeAgoAdmin = (iso: string | null) => {
+    if (!iso) return "Never";
+    const diff = (Date.now() - new Date(iso).getTime()) / 1000;
+    if (diff < 60) return "Just now";
+    if (diff < 3600) return `${Math.floor(diff / 60)}m ago`;
+    if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`;
+    return `${Math.floor(diff / 86400)}d ago`;
+  };
+
+  const weekData = analytics?.week_queries || [0,0,0,0];
+
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 24 }}>
+      {/* Header */}
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start" }}>
+        <div>
+          <div style={{ display: "flex", alignItems: "center", gap: 12, marginBottom: 4 }}>
+            <h1 style={{ margin: 0, fontSize: 38, fontWeight: 800, color: "#111", letterSpacing: "-0.04em" }}>Admin Panel</h1>
+            <span style={{
+              display: "inline-flex", alignItems: "center", gap: 6,
+              padding: "5px 14px", borderRadius: 100, fontSize: 12, fontWeight: 700,
+              background: "linear-gradient(135deg, #E8602C 0%, #f5975b 100%)",
+              color: "white", letterSpacing: "0.02em",
+              boxShadow: "0 2px 8px rgba(232,96,44,0.3)",
+            }}>
+              <Icon d={icons.shield} size={12} stroke={2.5} /> ADMIN
+            </span>
+          </div>
+          <p style={{ margin: 0, fontSize: 15, color: "#8A8A8A" }}>Platform-wide monitoring, user management, and system health.</p>
+        </div>
+        <div style={{ display: "flex", gap: 8 }}>
+          <button style={{ padding: "8px 16px", borderRadius: 10, border: "1px solid #E8E8E8", background: "white", color: "#6E6E6E", fontSize: 12, fontWeight: 600, cursor: "pointer", fontFamily: "Inter", display: "flex", alignItems: "center", gap: 6 }}>
+            <Icon d={icons.arrowDown} size={12} /> Export
+          </button>
+        </div>
+      </div>
+
+      {/* KPI Row */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(5, 1fr)", gap: 16 }}>
+        {[
+          { label: "Total Users", value: kpiQ2.toLocaleString(), icon: icons.user, color: "#6366F1", bg: "#EEF2FF" },
+          { label: "Total Documents", value: kpiQ3.toLocaleString(), icon: icons.documents, color: "#E8602C", bg: "#FFF0EB" },
+          { label: "Total Queries", value: kpiQ1.toLocaleString(), icon: icons.search, color: "#22C55E", bg: "#F0FDF4" },
+          { label: "Conversations", value: kpiQ4.toLocaleString(), icon: icons.ask, color: "#F59E0B", bg: "#FFFBEB" },
+          { label: "Uptime", value: system?.uptime_formatted || "—", icon: icons.compass, color: "#10B981", bg: "#ECFDF5" },
+        ].map((kpi, idx) => (
+          <Card key={kpi.label} className="hover-lift animate-fade-in-up" style={{ padding: "22px 24px", animationDelay: `${idx * 60}ms` }}>
+            <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: 16 }}>
+              <div style={{ width: 40, height: 40, background: kpi.bg, borderRadius: 12, display: "flex", alignItems: "center", justifyContent: "center", color: kpi.color }}>
+                <Icon d={kpi.icon} size={18} stroke={2} />
+              </div>
+            </div>
+            <p style={{ margin: 0, fontSize: 28, fontWeight: 800, color: "#111", letterSpacing: "-0.04em", lineHeight: 1 }}>{kpi.value}</p>
+            <p style={{ margin: "6px 0 0", fontSize: 11, color: "#AAAAAA", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" }}>{kpi.label}</p>
+          </Card>
+        ))}
+      </div>
+
+      {/* System Health + Platform Query Analytics */}
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1.6fr", gap: 16 }}>
+        {/* System Health */}
+        <Card style={{ padding: 28 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
+            <div>
+              <p style={{ margin: 0, fontSize: 13, fontWeight: 700, color: "#111", letterSpacing: "-0.01em" }}>System Health</p>
+              <p style={{ margin: "2px 0 0", fontSize: 12, color: "#AAAAAA" }}>Infrastructure status overview</p>
+            </div>
+            <Badge orange><StatusDot pulse /> Live</Badge>
+          </div>
+
+          <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+            {[
+              { label: "PostgreSQL Database", status: system?.database_status || "checking", desc: "Primary data store" },
+              { label: "ChromaDB Vector Store", status: system?.chromadb_status || "checking", desc: `${system?.chromadb_vectors?.toLocaleString() || 0} vectors stored` },
+              { label: "FastAPI Backend", status: "connected", desc: `Uptime: ${system?.uptime_formatted || "—"}` },
+            ].map((svc) => (
+              <div key={svc.label} style={{
+                display: "flex", alignItems: "center", gap: 14, padding: "14px 16px",
+                background: "#F8F8F6", borderRadius: 14, border: "1px solid #EFEFED",
+              }}>
+                <div style={{
+                  width: 10, height: 10, borderRadius: "50%",
+                  background: svc.status === "connected" ? "#22C55E" : svc.status === "checking" ? "#F59E0B" : "#EF4444",
+                  boxShadow: svc.status === "connected" ? "0 0 8px rgba(34,197,94,0.4)" : "none",
+                  flexShrink: 0,
+                }} />
+                <div style={{ flex: 1 }}>
+                  <p style={{ margin: 0, fontSize: 13, fontWeight: 600, color: "#111" }}>{svc.label}</p>
+                  <p style={{ margin: "2px 0 0", fontSize: 11, color: "#9A9A9A" }}>{svc.desc}</p>
+                </div>
+                <span style={{
+                  fontSize: 10, fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.04em",
+                  color: svc.status === "connected" ? "#22C55E" : svc.status === "checking" ? "#F59E0B" : "#EF4444",
+                  padding: "3px 10px", borderRadius: 100,
+                  background: svc.status === "connected" ? "#F0FDF4" : svc.status === "checking" ? "#FFFBEB" : "#FEF2F2",
+                }}>{svc.status}</span>
+              </div>
+            ))}
+          </div>
+
+          {/* Grounded rate donut */}
+          <div style={{ marginTop: 20, padding: "18px 20px", background: "#F8F8F6", borderRadius: 14, display: "flex", alignItems: "center", gap: 18 }}>
+            <DonutRing pct={analytics?.grounded_pct || 0} color="#E8602C" size={68} label={`${analytics?.grounded_pct || 0}%`} />
+            <div>
+              <p style={{ margin: 0, fontSize: 13, fontWeight: 700, color: "#111" }}>Grounded Rate</p>
+              <p style={{ margin: "4px 0 0", fontSize: 12, color: "#9A9A9A", lineHeight: 1.4 }}>Platform-wide answer<br />grounding accuracy</p>
+            </div>
+          </div>
+        </Card>
+
+        {/* Platform Query Analytics */}
+        <Card style={{ padding: 28 }}>
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 24 }}>
+            <div>
+              <p style={{ margin: 0, fontSize: 13, fontWeight: 700, color: "#111", letterSpacing: "-0.01em" }}>Platform Query Volume</p>
+              <p style={{ margin: "2px 0 0", fontSize: 12, color: "#AAAAAA" }}>All queries across all users</p>
+            </div>
+          </div>
+
+          {/* KPI row inside chart card */}
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 12, marginBottom: 24 }}>
+            {[
+              { l: "Total Queries", v: analytics?.total_queries?.toString() || "0" },
+              { l: "Successful", v: analytics?.successful?.toString() || "0" },
+              { l: "Avg. Latency", v: `${analytics?.avg_latency || 0}s` },
+              { l: "Grounded", v: `${analytics?.grounded_pct || 0}%` },
+            ].map((m) => (
+              <div key={m.l} style={{ padding: "12px 14px", background: "#F8F8F6", borderRadius: 10, border: "1px solid #EFEFED" }}>
+                <p style={{ margin: "0 0 4px", fontSize: 10, color: "#AAAAAA", fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.04em" }}>{m.l}</p>
+                <p style={{ margin: 0, fontSize: 20, fontWeight: 800, color: "#111", letterSpacing: "-0.03em" }}>{m.v}</p>
+              </div>
+            ))}
+          </div>
+
+          {/* Sparkline charts */}
+          <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr 1fr", gap: 16 }}>
+            <div style={{ padding: "16px 18px", background: "#F8F8F6", borderRadius: 14, border: "1px solid #EFEFED" }}>
+              <p style={{ margin: "0 0 12px", fontSize: 11, fontWeight: 600, color: "#9A9A9A", textTransform: "uppercase", letterSpacing: "0.04em" }}>Query Trend</p>
+              <Sparkline data={weekData.length > 1 ? weekData : [0,1,2,3]} color="#E8602C" width={140} height={48} />
+            </div>
+            <div style={{ padding: "16px 18px", background: "#F8F8F6", borderRadius: 14, border: "1px solid #EFEFED" }}>
+              <p style={{ margin: "0 0 12px", fontSize: 11, fontWeight: 600, color: "#9A9A9A", textTransform: "uppercase", letterSpacing: "0.04em" }}>Success Rate</p>
+              <Sparkline data={weekData.length > 1 ? weekData.map((v: number) => v * 0.9) : [0,1,2,3]} color="#22C55E" width={140} height={48} />
+            </div>
+            <div style={{ padding: "16px 18px", background: "#F8F8F6", borderRadius: 14, border: "1px solid #EFEFED" }}>
+              <p style={{ margin: "0 0 12px", fontSize: 11, fontWeight: 600, color: "#9A9A9A", textTransform: "uppercase", letterSpacing: "0.04em" }}>Latency</p>
+              <Sparkline data={[2.1, 1.8, 2.0, 1.6, 1.9, 1.7, 1.5]} color="#F59E0B" fill={false} width={140} height={48} />
+            </div>
+          </div>
+
+          {/* Agent Performance rings */}
+          <div style={{ marginTop: 20 }}>
+            <p style={{ margin: "0 0 14px", fontSize: 11, fontWeight: 600, color: "#9A9A9A", textTransform: "uppercase", letterSpacing: "0.04em" }}>Agent Performance</p>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 12 }}>
+              {(analytics?.agents || []).map((a: any, idx: number) => {
+                const colors = ["#E8602C", "#111111", "#6366F1"];
+                return (
+                  <div key={a.name} style={{ padding: "14px 16px", background: "#FAFAF8", borderRadius: 14, border: "1px solid #EBEBEB", display: "flex", alignItems: "center", gap: 14 }}>
+                    <DonutRing pct={a.success} color={colors[idx % 3]} size={52} label={`${a.success}%`} />
+                    <div>
+                      <p style={{ margin: 0, fontSize: 12, fontWeight: 700, color: "#111" }}>{a.name}</p>
+                      <p style={{ margin: "2px 0 0", fontSize: 11, color: "#AAAAAA" }}>{a.calls} calls · {a.latency}s avg</p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </Card>
+      </div>
+
+      {/* User Management */}
+      <Card style={{ overflow: "hidden" }}>
+        <div style={{ padding: "20px 24px", borderBottom: "1px solid #F0F0EE", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+          <div>
+            <p style={{ margin: 0, fontSize: 13, fontWeight: 700, color: "#111", letterSpacing: "-0.01em" }}>User Management</p>
+            <p style={{ margin: "2px 0 0", fontSize: 12, color: "#AAAAAA" }}>{users.length} registered user{users.length !== 1 ? "s" : ""}</p>
+          </div>
+          <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
+            <div style={{ position: "relative" }}>
+              <div style={{ position: "absolute", top: "50%", left: 10, transform: "translateY(-50%)", color: "#AAAAAA" }}>
+                <Icon d={icons.search} size={13} />
+              </div>
+              <input
+                value={userSearch}
+                onChange={(e) => setUserSearch(e.target.value)}
+                placeholder="Search users..."
+                style={{ background: "#F8F8F6", border: "1px solid #E8E8E8", borderRadius: 8, padding: "7px 12px 7px 30px", fontSize: 12, outline: "none", width: 180, fontFamily: "Inter", color: "#111" }}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Table header */}
+        <div style={{ padding: "12px 24px", borderBottom: "1px solid #F0F0EE", display: "grid", gridTemplateColumns: "2.5fr 0.8fr 0.8fr 0.8fr 1fr", gap: 16, background: "#FAFAF8" }}>
+          {["User ID", "Documents", "Queries", "Conversations", "Last Active"].map((h) => (
+            <p key={h} style={{ margin: 0, fontSize: 10, fontWeight: 700, color: "#AAAAAA", textTransform: "uppercase", letterSpacing: "0.05em" }}>{h}</p>
+          ))}
+        </div>
+
+        {/* Table rows */}
+        {filteredUsers.length === 0 ? (
+          <div style={{ padding: "40px 24px", textAlign: "center" }}>
+            <p style={{ margin: 0, fontSize: 13, color: "#BBBBBB" }}>No users found</p>
+          </div>
+        ) : (
+          filteredUsers.map((u: any, i: number) => (
+            <div
+              key={u.user_id}
+              className="animate-fade-in-up"
+              style={{
+                padding: "14px 24px",
+                borderBottom: i < filteredUsers.length - 1 ? "1px solid #F8F8F6" : "none",
+                display: "grid", gridTemplateColumns: "2.5fr 0.8fr 0.8fr 0.8fr 1fr", gap: 16,
+                alignItems: "center", cursor: "pointer", transition: "background 0.15s",
+                animationDelay: `${i * 40}ms`,
+              }}
+              onMouseEnter={(e) => (e.currentTarget.style.background = "#FAFAF8")}
+              onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+            >
+              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+                <div style={{
+                  width: 32, height: 32, borderRadius: 8,
+                  background: "linear-gradient(135deg, #E8602C, #f5975b)",
+                  display: "flex", alignItems: "center", justifyContent: "center", flexShrink: 0,
+                }}>
+                  <span style={{ color: "white", fontSize: 11, fontWeight: 700 }}>{u.user_id.substring(0, 2).toUpperCase()}</span>
+                </div>
+                <div>
+                  <p style={{ margin: 0, fontSize: 13, fontWeight: 600, color: "#111", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", maxWidth: 220 }}>{u.user_id}</p>
+                </div>
+              </div>
+              <span style={{ fontSize: 13, fontWeight: 600, color: "#111", fontVariantNumeric: "tabular-nums" }}>{u.documents}</span>
+              <span style={{ fontSize: 13, fontWeight: 600, color: "#111", fontVariantNumeric: "tabular-nums" }}>{u.queries}</span>
+              <span style={{ fontSize: 13, fontWeight: 600, color: "#111", fontVariantNumeric: "tabular-nums" }}>{u.conversations}</span>
+              <span style={{ fontSize: 12, color: "#9A9A9A" }}>{timeAgoAdmin(u.last_active)}</span>
+            </div>
+          ))
+        )}
+      </Card>
+
+      {/* Topics + Activity Logs */}
+      <div style={{ display: "grid", gridTemplateColumns: "1fr 1.6fr", gap: 16 }}>
+        {/* Top Topics */}
+        <Card style={{ padding: 28 }}>
+          <p style={{ margin: "0 0 22px", fontSize: 13, fontWeight: 700, color: "#111", letterSpacing: "-0.01em" }}>Top Topics (All Users)</p>
+          <div style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+            {(analytics?.topics || []).map((t: any, i: number) => (
+              <div key={t.topic} className="animate-fade-in-up" style={{ animationDelay: `${200 + i * 80}ms` }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline", marginBottom: 6 }}>
+                  <span style={{ fontSize: 13, fontWeight: 500, color: "#222" }}>{t.topic}</span>
+                  <span style={{ fontSize: 12, fontWeight: 700, color: "#111", fontVariantNumeric: "tabular-nums" }}>{t.count}</span>
+                </div>
+                <div style={{ height: 6, background: "#F0F0EE", borderRadius: 100, overflow: "hidden" }}>
+                  <div style={{
+                    height: "100%",
+                    width: mounted ? `${t.pct}%` : "0%",
+                    background: "linear-gradient(90deg, #E8602C, #f5975b)",
+                    borderRadius: 100,
+                    transition: `width ${0.9 + i * 0.1}s cubic-bezier(0.4,0,0.2,1) ${i * 60}ms`,
+                  }} />
+                </div>
+              </div>
+            ))}
+          </div>
+        </Card>
+
+        {/* Recent Activity Logs */}
+        <Card style={{ overflow: "hidden" }}>
+          <div style={{ padding: "20px 24px", borderBottom: "1px solid #F0F0EE", display: "flex", justifyContent: "space-between", alignItems: "center" }}>
+            <div>
+              <p style={{ margin: 0, fontSize: 13, fontWeight: 700, color: "#111", letterSpacing: "-0.01em" }}>Recent Activity Logs</p>
+              <p style={{ margin: "2px 0 0", fontSize: 12, color: "#AAAAAA" }}>All queries across the platform</p>
+            </div>
+            <Badge>{logs.length} entries</Badge>
+          </div>
+
+          <div style={{ padding: "10px 24px", borderBottom: "1px solid #F0F0EE", display: "grid", gridTemplateColumns: "1.5fr 2fr 0.7fr 0.7fr 0.8fr", gap: 12, background: "#FAFAF8" }}>
+            {["User", "Query", "Latency", "Status", "Time"].map((h) => (
+              <p key={h} style={{ margin: 0, fontSize: 10, fontWeight: 700, color: "#AAAAAA", textTransform: "uppercase", letterSpacing: "0.05em" }}>{h}</p>
+            ))}
+          </div>
+
+          <div style={{ maxHeight: 260, overflowY: "auto" }}>
+            {logs.length === 0 ? (
+              <div style={{ padding: "32px 24px", textAlign: "center" }}>
+                <p style={{ margin: 0, fontSize: 13, color: "#BBBBBB" }}>No activity logs yet</p>
+              </div>
+            ) : (
+              logs.slice(0, 20).map((log: any, i: number) => (
+                <div
+                  key={log.id}
+                  style={{
+                    padding: "10px 24px",
+                    borderBottom: i < Math.min(logs.length, 20) - 1 ? "1px solid #F8F8F6" : "none",
+                    display: "grid", gridTemplateColumns: "1.5fr 2fr 0.7fr 0.7fr 0.8fr", gap: 12,
+                    alignItems: "center", transition: "background 0.15s",
+                  }}
+                  onMouseEnter={(e) => (e.currentTarget.style.background = "#FAFAF8")}
+                  onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
+                >
+                  <span style={{ fontSize: 11, color: "#6E6E6E", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{log.user_id.substring(0, 12)}...</span>
+                  <span style={{ fontSize: 12, color: "#333", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", fontWeight: 500 }}>{log.query}</span>
+                  <span style={{ fontSize: 12, color: "#9A9A9A", fontVariantNumeric: "tabular-nums" }}>{log.latency}s</span>
+                  <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                    <StatusDot color={log.success ? "#22C55E" : "#EF4444"} />
+                    <span style={{ fontSize: 11, color: log.success ? "#22C55E" : "#EF4444", fontWeight: 600 }}>{log.success ? "OK" : "Fail"}</span>
+                  </div>
+                  <span style={{ fontSize: 11, color: "#BBBBBB" }}>{timeAgoAdmin(log.timestamp)}</span>
+                </div>
+              ))
+            )}
+          </div>
+        </Card>
+      </div>
+
+      {/* Quick Actions */}
+      <Card style={{ padding: 28 }}>
+        <p style={{ margin: "0 0 20px", fontSize: 13, fontWeight: 700, color: "#111", letterSpacing: "-0.01em" }}>Quick Actions</p>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, 1fr)", gap: 16 }}>
+          {[
+            { label: "Export Analytics", desc: "Download platform analytics as CSV", icon: icons.arrowDown, color: "#6366F1", bg: "#EEF2FF" },
+            { label: "Clear Vector Cache", desc: "Purge all ChromaDB embeddings", icon: icons.trash, color: "#EF4444", bg: "#FEF2F2" },
+            { label: "System Restart", desc: "Restart the backend services", icon: icons.compass, color: "#F59E0B", bg: "#FFFBEB" },
+          ].map((action) => (
+            <div
+              key={action.label}
+              className="hover-lift"
+              style={{
+                padding: "20px 22px", background: "#F8F8F6", borderRadius: 16,
+                border: "1px solid #EFEFED", cursor: "pointer", transition: "all 0.2s",
+              }}
+              onClick={() => {
+                if (action.label === "Clear Vector Cache") {
+                  if (confirm("Are you sure you want to clear ALL vector data? This cannot be undone.")) {
+                    alert("Vector cache cleared (demo mode)");
+                  }
+                } else if (action.label === "System Restart") {
+                  if (confirm("Are you sure you want to restart the system?")) {
+                    alert("System restart initiated (demo mode)");
+                  }
+                } else {
+                  alert("Analytics exported (demo mode)");
+                }
+              }}
+            >
+              <div style={{ width: 40, height: 40, background: action.bg, borderRadius: 12, display: "flex", alignItems: "center", justifyContent: "center", color: action.color, marginBottom: 14 }}>
+                <Icon d={action.icon} size={18} stroke={2} />
+              </div>
+              <p style={{ margin: 0, fontSize: 14, fontWeight: 700, color: "#111", letterSpacing: "-0.01em" }}>{action.label}</p>
+              <p style={{ margin: "4px 0 0", fontSize: 12, color: "#9A9A9A" }}>{action.desc}</p>
+            </div>
+          ))}
+        </div>
+      </Card>
+    </div>
+  );
+}
+
 // ─── App Shell ────────────────────────────────────────────────────────────────
 function MainApp() {
   const [page, setPage] = useState<Page>("dashboard");
+  const { role, isAdmin } = useUserRole();
+  const { user } = useUser();
+
+  const displayName = user?.firstName || user?.username || "User";
 
   const pageMap: Record<Page, React.ReactNode> = {
     dashboard: <Dashboard />,
@@ -1849,6 +2453,7 @@ function MainApp() {
     documents: <Documents />,
     analytics: <Analytics />,
     settings: <Settings />,
+    admin: <AdminPanel />,
   };
 
   const pageTitles: Record<Page, string> = {
@@ -1859,11 +2464,12 @@ function MainApp() {
     documents: "Documents",
     analytics: "Analytics",
     settings: "Settings",
+    admin: "Admin Panel",
   };
 
   return (
     <div style={{ display: "flex", height: "100vh", background: "#F3F3F1", overflow: "hidden" }}>
-      <Sidebar active={page} onNav={setPage} />
+      <Sidebar active={page} onNav={setPage} isAdmin={isAdmin} />
 
       <main style={{ flex: 1, overflow: "hidden", display: "flex", flexDirection: "column" }}>
         {/* Top bar */}
@@ -1905,8 +2511,10 @@ function MainApp() {
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <UserButton />
               <div>
-                <p style={{ margin: 0, fontSize: 12, fontWeight: 600, color: "#111" }}>Narayan</p>
-                <p style={{ margin: 0, fontSize: 10, color: "#AAAAAA" }}>Admin</p>
+                <p style={{ margin: 0, fontSize: 12, fontWeight: 600, color: "#111" }}>{displayName}</p>
+                <p style={{ margin: 0, fontSize: 10, color: isAdmin ? "#E8602C" : "#AAAAAA", fontWeight: isAdmin ? 600 : 400 }}>
+                  {isAdmin ? "Admin" : "User"}
+                </p>
               </div>
             </div>
           </div>
@@ -1925,7 +2533,85 @@ function MainApp() {
   );
 }
 
+function AdminLogin({ onLogin }: { onLogin: (token: string) => void }) {
+  const [username, setUsername] = useState("");
+  const [password, setPassword] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+
+  const handleLogin = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setLoading(true);
+    try {
+      const res = await fetch("http://localhost:8080/api/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username, password })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        onLogin(data.token);
+      } else {
+        setError("Invalid credentials");
+      }
+    } catch (err) {
+      setError("Failed to connect");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div style={{ display: "flex", justifyContent: "center", alignItems: "center", height: "100vh", background: "#F3F3F1" }}>
+      <div style={{ background: "white", padding: 40, borderRadius: 16, boxShadow: "0 10px 30px rgba(0,0,0,0.05)", width: 400 }}>
+        <h2 style={{ margin: "0 0 24px", textAlign: "center", fontFamily: "Inter", color: "#111", fontSize: 24, fontWeight: 700, letterSpacing: "-0.02em" }}>Admin Login</h2>
+        <form onSubmit={handleLogin} style={{ display: "flex", flexDirection: "column", gap: 16 }}>
+          <input type="text" placeholder="Username" value={username} onChange={(e) => setUsername(e.target.value)} style={{ padding: 14, borderRadius: 8, border: "1px solid #E8E8E6", fontSize: 14, outline: "none", fontFamily: "Inter" }} />
+          <input type="password" placeholder="Password" value={password} onChange={(e) => setPassword(e.target.value)} style={{ padding: 14, borderRadius: 8, border: "1px solid #E8E8E6", fontSize: 14, outline: "none", fontFamily: "Inter" }} />
+          {error && <p style={{ color: "#E8602C", fontSize: 13, margin: 0, fontWeight: 500 }}>{error}</p>}
+          <button type="submit" disabled={loading} style={{ padding: 14, borderRadius: 8, background: "#111", color: "white", fontWeight: 600, border: "none", cursor: "pointer", fontSize: 14, marginTop: 8 }}>{loading ? "Signing in..." : "Sign In"}</button>
+        </form>
+      </div>
+    </div>
+  );
+}
+
+function DedicatedAdminPage() {
+  const [token, setToken] = useState(localStorage.getItem("adminToken"));
+
+  if (!token) {
+    return <AdminLogin onLogin={(t) => { localStorage.setItem("adminToken", t); setToken(t); }} />;
+  }
+
+  return (
+    <div style={{ display: "flex", height: "100vh", background: "#F3F3F1", overflow: "hidden" }}>
+      <Sidebar active={"admin"} onNav={(p) => { if (p !== "admin") window.location.href = "/"; }} isAdmin={true} />
+      <main style={{ flex: 1, overflow: "hidden", display: "flex", flexDirection: "column" }}>
+        <div style={{ padding: "16px 32px", borderBottom: "1px solid #E8E8E6", background: "#F3F3F1" }}>
+          <span style={{ fontSize: 13, color: "#555", fontWeight: 500 }}>Admin Panel (Standalone)</span>
+          <button onClick={() => { localStorage.removeItem("adminToken"); setToken(null); }} style={{ float: "right", background: "none", border: "none", cursor: "pointer", color: "#E8602C", fontSize: 13, fontWeight: 600 }}>Log Out</button>
+        </div>
+        <div style={{ flex: 1, overflowY: "auto", padding: "28px 32px" }}>
+          <AdminPanel />
+        </div>
+      </main>
+    </div>
+  );
+}
+
 export default function App() {
+  const [currentPath, setCurrentPath] = useState(window.location.pathname);
+  
+  useEffect(() => {
+    const handlePop = () => setCurrentPath(window.location.pathname);
+    window.addEventListener("popstate", handlePop);
+    return () => window.removeEventListener("popstate", handlePop);
+  }, []);
+
+  if (currentPath === "/admin") {
+    return <DedicatedAdminPage />;
+  }
+
   return (
     <>
       <SignedIn>

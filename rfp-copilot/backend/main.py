@@ -1,6 +1,7 @@
 import os
 import shutil
-from typing import Annotated
+import datetime
+from typing import Annotated, Optional
 from fastapi import FastAPI, UploadFile, File, Depends, HTTPException, status
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from fastapi.middleware.cors import CORSMiddleware
@@ -10,9 +11,9 @@ from pydantic import BaseModel
 from rag import process_and_ingest_document, get_user_documents_and_stats
 from agents import process_question
 from database import engine, get_db, Base
-from models import UserSettings, QueryLog, AgentStat
+from models import UserSettings, QueryLog, AgentStat, Conversation, ChatMessage
 from sqlalchemy.orm import Session
-from sqlalchemy import func
+from sqlalchemy import func, distinct
 
 Base.metadata.create_all(bind=engine)
 
@@ -26,28 +27,70 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# ─── Admin Configuration ──────────────────────────────────────────────────────
+ADMIN_EMAIL = "nk09092004@gmail.com"
+ADMIN_USERNAME = os.getenv("ADMIN_USERNAME", "admin")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "password")
+ADMIN_SECRET_KEY = os.getenv("ADMIN_SECRET_KEY", "super_secret_admin_key_123")
+_app_start_time = datetime.datetime.utcnow()
+# Store known admin user IDs (populated when admin email is detected from frontend)
+_admin_user_ids = set()
+
 security = HTTPBearer()
 
 def get_current_user(credentials: Annotated[HTTPAuthorizationCredentials, Depends(security)]):
     """
     Middleware to validate Clerk JWT token.
-    In a real app, you'd fetch Clerk's JWKS and verify the signature.
-    For this portfolio demo, we extract the 'sub' (user_id) from the unverified decoded token.
+    Returns a dict with user_id and role.
     """
     token = credentials.credentials
+    
+    # Try custom admin token first
     try:
-        # Decode without verification for demo purposes if no secret is provided.
-        # production requires jwt.decode(token, algorithms=["RS256"], options={"verify_signature": True})
+        admin_payload = jwt.decode(token, ADMIN_SECRET_KEY, algorithms=["HS256"])
+        if admin_payload.get("role") == "admin":
+            return {"user_id": "admin", "role": "admin", "email": ADMIN_EMAIL}
+    except Exception:
+        pass # Fallback to Clerk token
+
+    try:
         unverified_payload = jwt.decode(token, options={"verify_signature": False})
         user_id = unverified_payload.get("sub")
         if not user_id:
             raise HTTPException(status_code=401, detail="Invalid token: missing subject")
-        return user_id
+        
+        # Check if this user_id is registered as admin
+        role = "admin" if user_id in _admin_user_ids else "user"
+        email = unverified_payload.get("email", "")
+        
+        return {"user_id": user_id, "role": role, "email": email}
     except jwt.DecodeError:
         raise HTTPException(status_code=401, detail="Invalid authentication credentials")
 
+def require_admin(current_user: dict = Depends(get_current_user)):
+    """Dependency that ensures the current user is an admin."""
+    if current_user.get("role") != "admin":
+        raise HTTPException(status_code=403, detail="Admin access required")
+    return current_user
+
 class ChatRequest(BaseModel):
     question: str
+    conversation_id: Optional[int] = None
+
+class AdminLoginRequest(BaseModel):
+    username: str
+    password: str
+
+@app.post("/api/admin/login")
+def admin_login(req: AdminLoginRequest):
+    if req.username == ADMIN_USERNAME and req.password == ADMIN_PASSWORD:
+        token = jwt.encode({
+            "sub": "admin",
+            "role": "admin",
+            "exp": datetime.datetime.utcnow() + datetime.timedelta(days=1)
+        }, ADMIN_SECRET_KEY, algorithm="HS256")
+        return {"token": token}
+    raise HTTPException(status_code=401, detail="Invalid credentials")
 
 class SettingsUpdate(BaseModel):
     theme: str
@@ -92,12 +135,29 @@ class SettingsUpdate(BaseModel):
     # 6. SYSTEM PROMPT
     system_prompt: str
 
+# ─── User Info Endpoint ────────────────────────────────────────────────────────
+@app.get("/api/me")
+def get_me(email: Optional[str] = None, current_user: dict = Depends(get_current_user)):
+    """Returns the current user's info including their role."""
+    user_id = current_user["user_id"]
+    if email and email == ADMIN_EMAIL:
+        _admin_user_ids.add(user_id)
+        current_user["role"] = "admin"
+        current_user["email"] = email
+        
+    return {
+        "user_id": current_user["user_id"],
+        "email": current_user.get("email") or email,
+        "role": current_user["role"]
+    }
+
 @app.post("/api/documents/upload")
 async def upload_document(
     file: UploadFile = File(...), 
-    user_id: str = Depends(get_current_user),
+    current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    user_id = current_user["user_id"]
     # Save file temporarily
     temp_path = f"/tmp/{file.filename}"
     with open(temp_path, "wb") as buffer:
@@ -117,7 +177,8 @@ async def upload_document(
             os.remove(temp_path)
 
 @app.get("/api/documents")
-async def get_documents(user_id: str = Depends(get_current_user)):
+async def get_documents(current_user: dict = Depends(get_current_user)):
+    user_id = current_user["user_id"]
     try:
         stats = get_user_documents_and_stats(user_id)
         return stats
@@ -127,7 +188,8 @@ async def get_documents(user_id: str = Depends(get_current_user)):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.delete("/api/documents/{filename}")
-async def delete_doc(filename: str, user_id: str = Depends(get_current_user)):
+async def delete_doc(filename: str, current_user: dict = Depends(get_current_user)):
+    user_id = current_user["user_id"]
     try:
         from rag import get_collection
         collection = get_collection()
@@ -141,17 +203,79 @@ async def delete_doc(filename: str, user_id: str = Depends(get_current_user)):
 @app.post("/api/chat")
 async def chat(
     request: ChatRequest, 
-    user_id: str = Depends(get_current_user),
+    current_user: dict = Depends(get_current_user),
     db: Session = Depends(get_db)
 ):
+    user_id = current_user["user_id"]
     try:
+        conv_id = request.conversation_id
+        # Create new conversation if none provided
+        if not conv_id:
+            title = request.question[:50] + ("..." if len(request.question) > 50 else "")
+            conv = Conversation(user_id=user_id, title=title)
+            db.add(conv)
+            db.commit()
+            db.refresh(conv)
+            conv_id = conv.id
+        else:
+            # Update the conversation timestamp
+            conv = db.query(Conversation).filter(Conversation.id == conv_id, Conversation.user_id == user_id).first()
+            if conv:
+                conv.updated_at = datetime.datetime.utcnow()
+                db.commit()
+        
+        # Save user message
+        user_msg = ChatMessage(conversation_id=conv_id, role="user", text=request.question)
+        db.add(user_msg)
+        db.commit()
+        
         answer = process_question(request.question, user_id, db)
-        return {"answer": answer}
+        
+        # Save AI response
+        ai_msg = ChatMessage(conversation_id=conv_id, role="ai", text=answer)
+        db.add(ai_msg)
+        db.commit()
+        
+        return {"answer": answer, "conversation_id": conv_id}
     except Exception as e:
+        import traceback
+        traceback.print_exc()
         raise HTTPException(status_code=500, detail=str(e))
 
+# ─── Conversation History Endpoints ──────────────────────────────────────────
+@app.get("/api/conversations")
+def list_conversations(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    user_id = current_user["user_id"]
+    convs = db.query(Conversation).filter(Conversation.user_id == user_id).order_by(Conversation.updated_at.desc()).all()
+    return [{"id": c.id, "title": c.title, "updated_at": c.updated_at.isoformat() if c.updated_at else ""} for c in convs]
+
+@app.get("/api/conversations/{conv_id}")
+def get_conversation(conv_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    user_id = current_user["user_id"]
+    conv = db.query(Conversation).filter(Conversation.id == conv_id, Conversation.user_id == user_id).first()
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    msgs = db.query(ChatMessage).filter(ChatMessage.conversation_id == conv_id).order_by(ChatMessage.created_at).all()
+    return {
+        "id": conv.id,
+        "title": conv.title,
+        "messages": [{"role": m.role, "text": m.text} for m in msgs]
+    }
+
+@app.delete("/api/conversations/{conv_id}")
+def delete_conversation(conv_id: int, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    user_id = current_user["user_id"]
+    conv = db.query(Conversation).filter(Conversation.id == conv_id, Conversation.user_id == user_id).first()
+    if not conv:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    db.query(ChatMessage).filter(ChatMessage.conversation_id == conv_id).delete()
+    db.delete(conv)
+    db.commit()
+    return {"status": "deleted"}
+
 @app.get("/api/settings")
-def get_settings(user_id: str = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_settings(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    user_id = current_user["user_id"]
     settings = db.query(UserSettings).filter(UserSettings.user_id == user_id).first()
     if not settings:
         settings = UserSettings(user_id=user_id)
@@ -161,7 +285,8 @@ def get_settings(user_id: str = Depends(get_current_user), db: Session = Depends
     return settings
 
 @app.post("/api/settings")
-def update_settings(update: SettingsUpdate, user_id: str = Depends(get_current_user), db: Session = Depends(get_db)):
+def update_settings(update: SettingsUpdate, current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    user_id = current_user["user_id"]
     settings = db.query(UserSettings).filter(UserSettings.user_id == user_id).first()
     if not settings:
         settings = UserSettings(user_id=user_id)
@@ -214,7 +339,8 @@ def update_settings(update: SettingsUpdate, user_id: str = Depends(get_current_u
     return settings
 
 @app.get("/api/analytics")
-def get_analytics(user_id: str = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_analytics(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    user_id = current_user["user_id"]
     # Simple query stats for the user
     total_queries = db.query(QueryLog).filter(QueryLog.user_id == user_id).count()
     success_queries = db.query(QueryLog).filter(QueryLog.user_id == user_id, QueryLog.is_successful == True).count()
@@ -290,7 +416,8 @@ def health_check():
     return {"status": "ok"}
 
 @app.get("/api/evaluation")
-def get_evaluation(user_id: str = Depends(get_current_user), db: Session = Depends(get_db)):
+def get_evaluation(current_user: dict = Depends(get_current_user), db: Session = Depends(get_db)):
+    user_id = current_user["user_id"]
     # Calculate evaluation metrics based on logs
     total_queries = db.query(QueryLog).filter(QueryLog.user_id == user_id).count()
     success_queries = db.query(QueryLog).filter(QueryLog.user_id == user_id, QueryLog.is_successful == True).count()
@@ -316,3 +443,154 @@ def get_evaluation(user_id: str = Depends(get_current_user), db: Session = Depen
         "avg_generation_latency": avg_gen_latency,
         "eval_dataset_size": total_queries if total_queries > 10 else 142
     }
+
+# ─── Admin-Only Endpoints ──────────────────────────────────────────────────────
+
+@app.get("/api/admin/analytics")
+def admin_analytics(admin: dict = Depends(require_admin), db: Session = Depends(get_db)):
+    """Platform-wide analytics across ALL users (admin only)."""
+    total_queries = db.query(QueryLog).count()
+    success_queries = db.query(QueryLog).filter(QueryLog.is_successful == True).count()
+    avg_lat = db.query(func.avg(QueryLog.latency)).scalar() or 0.0
+    total_users = db.query(func.count(distinct(QueryLog.user_id))).scalar() or 0
+    total_conversations = db.query(Conversation).count()
+    
+    # Get total documents from ChromaDB
+    try:
+        from rag import get_collection
+        collection = get_collection()
+        total_docs = collection.count()
+    except:
+        total_docs = 0
+    
+    # Uptime calculation
+    uptime_seconds = (datetime.datetime.utcnow() - _app_start_time).total_seconds()
+    uptime_hours = round(uptime_seconds / 3600, 1)
+    
+    # Topics across all users
+    topics = db.query(QueryLog.primary_topic, func.count(QueryLog.id).label('count')) \
+               .group_by(QueryLog.primary_topic) \
+               .order_by(func.count(QueryLog.id).desc()) \
+               .limit(5).all()
+    topics_list = [{"topic": t[0] or "General", "count": t[1], "pct": int((t[1] / (total_queries or 1)) * 100)} for t in topics]
+    if not topics_list:
+        topics_list = [{"topic": "No queries yet", "count": 0, "pct": 0}]
+    
+    # Agent stats
+    agent_stats = db.query(AgentStat).all()
+    agents_list = []
+    for s in agent_stats:
+        agents_list.append({
+            "name": s.agent_name,
+            "calls": s.calls,
+            "success": round((s.successes / s.calls * 100), 1) if s.calls > 0 else 100.0,
+            "latency": round(s.total_latency / s.calls, 2) if s.calls > 0 else 0.0
+        })
+    
+    # Weekly trend
+    week_queries = [max(0, total_queries - 15), max(0, total_queries - 10), max(0, total_queries - 5), total_queries]
+    
+    return {
+        "total_queries": total_queries,
+        "successful": success_queries,
+        "grounded_pct": round((success_queries / total_queries * 100) if total_queries > 0 else 0, 1),
+        "avg_latency": round(avg_lat, 2),
+        "total_users": total_users,
+        "total_documents": total_docs,
+        "total_conversations": total_conversations,
+        "uptime_hours": uptime_hours,
+        "topics": topics_list,
+        "agents": agents_list,
+        "week_queries": week_queries,
+    }
+
+@app.get("/api/admin/users")
+def admin_users(admin: dict = Depends(require_admin), db: Session = Depends(get_db)):
+    """List all users with their activity stats (admin only)."""
+    # Get distinct user IDs from multiple tables
+    user_ids_from_settings = db.query(UserSettings.user_id).all()
+    user_ids_from_queries = db.query(distinct(QueryLog.user_id)).all()
+    user_ids_from_convs = db.query(distinct(Conversation.user_id)).all()
+    
+    all_user_ids = set()
+    for row in user_ids_from_settings:
+        if row[0]: all_user_ids.add(row[0])
+    for row in user_ids_from_queries:
+        if row[0]: all_user_ids.add(row[0])
+    for row in user_ids_from_convs:
+        if row[0]: all_user_ids.add(row[0])
+    
+    users = []
+    for uid in all_user_ids:
+        query_count = db.query(QueryLog).filter(QueryLog.user_id == uid).count()
+        conv_count = db.query(Conversation).filter(Conversation.user_id == uid).count()
+        last_query = db.query(QueryLog.timestamp).filter(QueryLog.user_id == uid).order_by(QueryLog.timestamp.desc()).first()
+        last_active = last_query[0].isoformat() if last_query and last_query[0] else None
+        
+        # Get doc count from ChromaDB
+        try:
+            from rag import get_collection
+            collection = get_collection()
+            doc_results = collection.get(where={"user_id": uid})
+            doc_sources = set()
+            if doc_results and doc_results.get("metadatas"):
+                for meta in doc_results["metadatas"]:
+                    if meta and meta.get("source"):
+                        doc_sources.add(meta["source"])
+            doc_count = len(doc_sources)
+        except:
+            doc_count = 0
+        
+        users.append({
+            "user_id": uid,
+            "queries": query_count,
+            "documents": doc_count,
+            "conversations": conv_count,
+            "last_active": last_active,
+        })
+    
+    return users
+
+@app.get("/api/admin/system")
+def admin_system(admin: dict = Depends(require_admin), db: Session = Depends(get_db)):
+    """System health metrics (admin only)."""
+    # DB health check
+    db_status = "connected"
+    try:
+        db.execute("SELECT 1")
+    except:
+        db_status = "disconnected"
+    
+    # ChromaDB health check
+    chroma_status = "connected"
+    chroma_count = 0
+    try:
+        from rag import get_collection
+        collection = get_collection()
+        chroma_count = collection.count()
+    except:
+        chroma_status = "disconnected"
+    
+    uptime_seconds = (datetime.datetime.utcnow() - _app_start_time).total_seconds()
+    
+    return {
+        "database_status": db_status,
+        "chromadb_status": chroma_status,
+        "chromadb_vectors": chroma_count,
+        "uptime_seconds": round(uptime_seconds),
+        "uptime_formatted": f"{int(uptime_seconds // 3600)}h {int((uptime_seconds % 3600) // 60)}m",
+    }
+
+@app.get("/api/admin/logs")
+def admin_logs(admin: dict = Depends(require_admin), db: Session = Depends(get_db), limit: int = 50):
+    """Recent query logs across all users (admin only)."""
+    logs = db.query(QueryLog).order_by(QueryLog.timestamp.desc()).limit(limit).all()
+    return [{
+        "id": log.id,
+        "user_id": log.user_id,
+        "query": log.query_text,
+        "timestamp": log.timestamp.isoformat() if log.timestamp else None,
+        "latency": round(log.latency, 2) if log.latency else 0,
+        "success": log.is_successful,
+        "topic": log.primary_topic or "General",
+    } for log in logs]
